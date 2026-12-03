@@ -1,4 +1,4 @@
-n<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="id" class="dark">
 <head>
   <meta charset="UTF-8" />
@@ -9,7 +9,7 @@ n<!DOCTYPE html>
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <style>
     body { background: #070b14; color: #e2e8f0; font-family: 'Plus Jakarta Sans', sans-serif; }
@@ -18,6 +18,16 @@ n<!DOCTYPE html>
     ::-webkit-scrollbar { width: 7px; height: 7px; }
     ::-webkit-scrollbar-track { background: #0b1120; }
     ::-webkit-scrollbar-thumb { background: #334155; border-radius: 99px; }
+    @keyframes marqueeScroll {
+      0% { transform: translateX(0); }
+      100% { transform: translateX(-50%); }
+    }
+    .animate-marquee {
+      display: flex;
+      width: max-content;
+      animation: marqueeScroll 38s linear infinite;
+    }
+    .animate-marquee:hover { animation-play-state: paused; }
   </style>
 </head>
 <body>
@@ -27,103 +37,461 @@ n<!DOCTYPE html>
     const { useState, useEffect, useMemo, useRef } = React;
     const fmtRp = (n) => (n != null && !isNaN(n) ? "Rp " + Math.round(Number(n)).toLocaleString("id-ID") : "-");
 
-    function TickerTape() {
-      const ref = useRef(null);
+    function IdxTickerTape({ stocks, onSelectTicker }) {
+      const items = useMemo(() => {
+        if (!stocks || stocks.length === 0) return [];
+        const featured = ["BRIS", "TLKM", "ADRO", "AMMN", "ANTM", "ASII", "ICBP", "PGEO", "BBCA", "BBRI", "BMRI", "BREN", "TPIA", "PTBA", "INDF"];
+        const map = {};
+        stocks.forEach((s) => { map[s.ticker] = s; });
+        const picked = featured.map((t) => map[t]).filter(Boolean);
+        return picked.length >= 6 ? picked : stocks.slice(0, 15);
+      }, [stocks]);
+
+      if (items.length === 0) {
+        return <div className="w-full h-8 bg-slate-950 border-b border-slate-800/80 flex items-center px-4 text-[11px] font-mono text-slate-400">IDX REAL-TIME FEED • Memuat data pasar BEI...</div>;
+      }
+
+      const loopItems = [...items, ...items];
+      return (
+        <div className="w-full bg-slate-950 border-b border-slate-800/80 overflow-hidden py-1.5">
+          <div className="animate-marquee flex items-center gap-6 px-4 text-xs font-mono">
+            {loopItems.map((s, idx) => (
+              <button
+                key={`${s.ticker}-${idx}`}
+                onClick={() => onSelectTicker && onSelectTicker(s.ticker)}
+                className="inline-flex items-center gap-2 hover:bg-slate-800/80 px-2 py-0.5 rounded transition whitespace-nowrap"
+              >
+                <span className="font-bold text-white">IDX:{s.ticker}</span>
+                <span className="text-slate-300">{Number(s.close).toLocaleString("id-ID")}</span>
+                <span className={`font-bold ${s.change > 0 ? "text-emerald-400" : s.change < 0 ? "text-rose-400" : "text-slate-400"}`}>
+                  {s.change > 0 ? "▲ +" : s.change < 0 ? "▼ " : "• "}{s.change}%
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    function IdxCandlestickChart({ ticker, interval, expanded, stockPlan }) {
+      const mainRef = useRef(null);
+      const macdRef = useRef(null);
+      const rsiRef = useRef(null);
+
+      const [candles, setCandles] = useState([]);
+      const [loading, setLoading] = useState(true);
+      const [err, setErr] = useState("");
+      const [lastUpdate, setLastUpdate] = useState("-");
+      const [hoverBar, setHoverBar] = useState(null);
+
+      const [layers, setLayers] = useState({
+        ma5: true,
+        ma20: true,
+        ma200: true,
+        bb: true,
+        vwap: true,
+        vol: true,
+        macd: true,
+        rsi: true,
+        levels: true,
+      });
+
+      const toggleLayer = (k) => setLayers((prev) => ({ ...prev, [k]: !prev[k] }));
+
+      const loadChartData = async (silent = false) => {
+        if (!ticker) return;
+        if (!silent) setLoading(true);
+        setErr("");
+        try {
+          const res = await fetch(`/api/chart?ticker=${encodeURIComponent(ticker)}&interval=${encodeURIComponent(interval)}`);
+          const d = await res.json();
+          if (d.error) throw new Error(d.error);
+          setCandles(d.candles || []);
+          setLastUpdate(d.updated_at || "-");
+        } catch (e) {
+          setErr(e.message);
+        } finally {
+          if (!silent) setLoading(false);
+        }
+      };
+
       useEffect(() => {
-        const host = ref.current;
-        if (!host || host.childElementCount > 0) return;
-        const wrap = document.createElement("div");
-        wrap.className = "tradingview-widget-container";
-        const w = document.createElement("div");
-        w.className = "tradingview-widget-container__widget";
-        wrap.appendChild(w);
-        const s = document.createElement("script");
-        s.type = "text/javascript";
-        s.src = "https://s3.tradingview.com/external-embedding/embed-widget-ticker-tape.js";
-        s.async = true;
-        s.text = JSON.stringify({
-          symbols: [
-            { description: "IHSG", proName: "IDX:COMPOSITE" }, { description: "BRIS", proName: "IDX:BRIS" },
-            { description: "TLKM", proName: "IDX:TLKM" }, { description: "ADRO", proName: "IDX:ADRO" },
-            { description: "AMMN", proName: "IDX:AMMN" }, { description: "ANTM", proName: "IDX:ANTM" },
-            { description: "ASII", proName: "IDX:ASII" }, { description: "ICBP", proName: "IDX:ICBP" },
-            { description: "PGEO", proName: "IDX:PGEO" },
-          ],
-          showSymbolLogo: true, isTransparent: true, displayMode: "adaptive", colorTheme: "dark", locale: "id",
+        loadChartData(false);
+        const timer = setInterval(() => loadChartData(true), 20000);
+        return () => clearInterval(timer);
+      }, [ticker, interval]);
+
+      useEffect(() => {
+        if (!candles || candles.length === 0 || !mainRef.current) return;
+        if (typeof LightweightCharts === "undefined") return;
+
+        const isIntraday = ["15", "60", "15m", "60m"].includes(interval);
+        const mainHeight = expanded ? 390 : 290;
+        const subHeight = expanded ? 120 : 95;
+
+        const baseChartOpts = (el, height, showTimeScale) => ({
+          width: el.clientWidth,
+          height,
+          layout: {
+            background: { type: "solid", color: "#070b14" },
+            textColor: "#94a3b8",
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 11,
+          },
+          grid: {
+            vertLines: { color: "rgba(30, 41, 59, 0.55)" },
+            horzLines: { color: "rgba(30, 41, 59, 0.55)" },
+          },
+          crosshair: {
+            mode: LightweightCharts.CrosshairMode.Normal,
+            vertLine: { color: "#475569", width: 1, style: 2 },
+            horzLine: { color: "#475569", width: 1, style: 2 },
+          },
+          rightPriceScale: {
+            borderColor: "#1e293b",
+            minimumWidth: 68,
+          },
+          timeScale: {
+            borderColor: "#1e293b",
+            visible: showTimeScale,
+            timeVisible: isIntraday,
+            secondsVisible: false,
+          },
+          handleScroll: { vertTouchDrag: false },
         });
-        wrap.appendChild(s);
-        host.appendChild(wrap);
-      }, []);
-      return <div ref={ref} className="w-full bg-slate-950 border-b border-slate-800/80" />;
-    }
 
-    function TradingViewChart({ ticker, interval, expanded }) {
-      const ref = useRef(null);
-      useEffect(() => {
-        if (!ticker || !ref.current) return;
-        let timer = null;
-        const mount = () => {
-          if (!ref.current) return;
-          if (typeof TradingView !== "undefined") {
-            ref.current.innerHTML = "";
-            new TradingView.widget({
-              autosize: true, symbol: "IDX:" + ticker, interval, timezone: "Asia/Jakarta",
-              theme: "dark", style: "1", locale: "id", toolbar_bg: "#0f172a",
-              enable_publishing: false, allow_symbol_change: true,
-              studies: [{ id: "MASimple@tv-basicstudies", inputs: { length: 20 } }, { id: "MASimple@tv-basicstudies", inputs: { length: 50 } }, "RSI@tv-basicstudies", "MACD@tv-basicstudies"],
-              container_id: "tv_react_chart",
+        mainRef.current.innerHTML = "";
+        const mainChart = LightweightCharts.createChart(
+          mainRef.current,
+          baseChartOpts(mainRef.current, mainHeight, !layers.macd && !layers.rsi)
+        );
+
+        const candleSeries = mainChart.addCandlestickSeries({
+          upColor: "#10b981",
+          downColor: "#f43f5e",
+          borderUpColor: "#10b981",
+          borderDownColor: "#f43f5e",
+          wickUpColor: "#10b981",
+          wickDownColor: "#f43f5e",
+        });
+
+        const candleData = candles.map((c) => ({
+          time: c.time,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        }));
+        candleSeries.setData(candleData);
+
+        if (layers.levels && stockPlan) {
+          if (stockPlan.tp1) {
+            candleSeries.createPriceLine({
+              price: stockPlan.tp1,
+              color: "#10b981",
+              lineWidth: 1,
+              lineStyle: 2,
+              axisLabelVisible: true,
+              title: "TP1",
             });
-          } else { timer = setTimeout(mount, 250); }
+          }
+          if (stockPlan.entry_high) {
+            candleSeries.createPriceLine({
+              price: stockPlan.entry_high,
+              color: "#38bdf8",
+              lineWidth: 1,
+              lineStyle: 2,
+              axisLabelVisible: true,
+              title: "ENTRY",
+            });
+          }
+          if (stockPlan.stop_loss) {
+            candleSeries.createPriceLine({
+              price: stockPlan.stop_loss,
+              color: "#f43f5e",
+              lineWidth: 1,
+              lineStyle: 2,
+              axisLabelVisible: true,
+              title: "SL",
+            });
+          }
+        }
+
+        const addLine = (chart, key, color, lineWidth = 1.5, lineStyle = 0) => {
+          const pts = candles
+            .filter((c) => c[key] != null && !isNaN(c[key]))
+            .map((c) => ({ time: c.time, value: c[key] }));
+          if (pts.length === 0) return null;
+          const s = chart.addLineSeries({
+            color,
+            lineWidth,
+            lineStyle,
+            priceLineVisible: false,
+            lastValueVisible: true,
+            crosshairMarkerVisible: false,
+          });
+          s.setData(pts);
+          return s;
         };
-        mount();
-        return () => timer && clearTimeout(timer);
-      }, [ticker, interval, expanded]);
-      return <div id="tv_react_chart" ref={ref} style={{ height: expanded ? "620px" : "460px" }} className="w-full bg-slate-950" />;
+
+        if (layers.ma5) addLine(mainChart, "ma5", "#38bdf8", 1.5);
+        if (layers.ma20) addLine(mainChart, "ma20", "#f59e0b", 1.7);
+        if (layers.ma200) addLine(mainChart, "ma200", "#a855f7", 2.0);
+        if (layers.vwap) addLine(mainChart, "vwap", "#ec4899", 1.6, 2);
+
+        if (layers.bb) {
+          addLine(mainChart, "bb_upper", "rgba(45, 212, 191, 0.75)", 1.1, 1);
+          addLine(mainChart, "bb_lower", "rgba(45, 212, 191, 0.75)", 1.1, 1);
+        }
+
+        if (layers.vol) {
+          const volSeries = mainChart.addHistogramSeries({
+            priceFormat: { type: "volume" },
+            priceScaleId: "vol_scale",
+          });
+          mainChart.priceScale("vol_scale").applyOptions({
+            scaleMargins: { top: 0.8, bottom: 0 },
+          });
+          volSeries.setData(
+            candles.map((c) => ({
+              time: c.time,
+              value: c.volume,
+              color: c.close >= c.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
+            }))
+          );
+        }
+
+        const charts = [mainChart];
+
+        // Subchart MACD (12, 26, 9)
+        let macdChart = null;
+        if (layers.macd && macdRef.current) {
+          macdRef.current.innerHTML = "";
+          macdChart = LightweightCharts.createChart(
+            macdRef.current,
+            baseChartOpts(macdRef.current, subHeight, !layers.rsi)
+          );
+          const histSeries = macdChart.addHistogramSeries({
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+          histSeries.setData(
+            candles
+              .filter((c) => c.macd_hist != null)
+              .map((c) => ({
+                time: c.time,
+                value: c.macd_hist,
+                color: c.macd_hist >= 0 ? "rgba(16, 185, 129, 0.65)" : "rgba(244, 63, 94, 0.65)",
+              }))
+          );
+          addLine(macdChart, "macd", "#38bdf8", 1.5);
+          addLine(macdChart, "macd_signal", "#f59e0b", 1.5);
+          charts.push(macdChart);
+        }
+
+        // Subchart RSI (14)
+        let rsiChart = null;
+        if (layers.rsi && rsiRef.current) {
+          rsiRef.current.innerHTML = "";
+          rsiChart = LightweightCharts.createChart(
+            rsiRef.current,
+            baseChartOpts(rsiRef.current, subHeight, true)
+          );
+          const rsiSeries = addLine(rsiChart, "rsi", "#c084fc", 1.7);
+          if (rsiSeries) {
+            rsiSeries.createPriceLine({ price: 70, color: "rgba(244, 63, 94, 0.6)", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "70" });
+            rsiSeries.createPriceLine({ price: 30, color: "rgba(16, 185, 129, 0.6)", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "30" });
+          }
+          charts.push(rsiChart);
+        }
+
+        // Sinkronisasi Zoom & Scroll antar panel
+        let syncing = false;
+        charts.forEach((src, i) => {
+          src.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+            if (syncing || !range) return;
+            syncing = true;
+            charts.forEach((dst, j) => {
+              if (i !== j) dst.timeScale().setVisibleLogicalRange(range);
+            });
+            syncing = false;
+          });
+        });
+
+        // Crosshair HUD Sync
+        const byTime = {};
+        candles.forEach((c) => { byTime[String(c.time)] = c; });
+        mainChart.subscribeCrosshairMove((param) => {
+          if (!param || !param.time) {
+            setHoverBar(null);
+            return;
+          }
+          const found = byTime[String(param.time)];
+          if (found) setHoverBar(found);
+        });
+
+        mainChart.timeScale().fitContent();
+
+        const handleResize = () => {
+          if (mainRef.current) mainChart.applyOptions({ width: mainRef.current.clientWidth });
+          if (macdChart && macdRef.current) macdChart.applyOptions({ width: macdRef.current.clientWidth });
+          if (rsiChart && rsiRef.current) rsiChart.applyOptions({ width: rsiRef.current.clientWidth });
+        };
+        window.addEventListener("resize", handleResize);
+
+        return () => {
+          window.removeEventListener("resize", handleResize);
+          charts.forEach((ch) => { try { ch.remove(); } catch {} });
+        };
+      }, [candles, layers, expanded, interval, stockPlan]);
+
+      const activeBar = hoverBar || (candles.length ? candles[candles.length - 1] : null);
+
+      const toggles = [
+        ["ma5", "MA5", "text-sky-400 border-sky-500/40 bg-sky-500/15"],
+        ["ma20", "MA20", "text-amber-400 border-amber-500/40 bg-amber-500/15"],
+        ["ma200", "MA200", "text-purple-400 border-purple-500/40 bg-purple-500/15"],
+        ["bb", "BB(20,2)", "text-teal-300 border-teal-500/40 bg-teal-500/15"],
+        ["vwap", "VWAP", "text-pink-400 border-pink-500/40 bg-pink-500/15"],
+        ["vol", "VOL", "text-emerald-300 border-emerald-500/40 bg-emerald-500/15"],
+        ["macd", "MACD", "text-cyan-300 border-cyan-500/40 bg-cyan-500/15"],
+        ["rsi", "RSI(14)", "text-fuchsia-300 border-fuchsia-500/40 bg-fuchsia-500/15"],
+        ["levels", "TP/SL", "text-slate-200 border-slate-500/40 bg-slate-700/40"],
+      ];
+
+      return (
+        <div className="w-full bg-[#070b14]">
+          {/* Toolbar Indikator */}
+          <div className="px-3 py-2 border-b border-slate-800/90 bg-slate-950/90 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {toggles.map(([key, label, activeStyle]) => (
+                <button
+                  key={key}
+                  onClick={() => toggleLayer(key)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition ${
+                    layers[key] ? activeStyle : "text-slate-500 border-slate-800 bg-slate-900/50 hover:text-slate-300"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2 text-[10px] font-mono text-slate-400">
+              <span className="inline-flex items-center gap-1 text-emerald-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                IDX LIVE ({lastUpdate})
+              </span>
+              <button onClick={() => loadChartData(false)} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">↻</button>
+            </div>
+          </div>
+
+          {/* Live OHLCV + Indicator Values Bar */}
+          {activeBar && (
+            <div className="px-3 py-1.5 border-b border-slate-800/70 bg-slate-900/60 flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-mono">
+              <span className="text-slate-400">{activeBar.date}</span>
+              <span>O:<b className="text-white">{Math.round(activeBar.open).toLocaleString("id-ID")}</b></span>
+              <span>H:<b className="text-emerald-400">{Math.round(activeBar.high).toLocaleString("id-ID")}</b></span>
+              <span>L:<b className="text-rose-400">{Math.round(activeBar.low).toLocaleString("id-ID")}</b></span>
+              <span>C:<b className={activeBar.close >= activeBar.open ? "text-emerald-400" : "text-rose-400"}>{Math.round(activeBar.close).toLocaleString("id-ID")}</b></span>
+              <span>Vol:<b className="text-slate-200">{Number(activeBar.volume).toLocaleString("id-ID")}</b></span>
+              {layers.ma5 && activeBar.ma5 != null && <span className="text-sky-400">MA5:{activeBar.ma5.toLocaleString("id-ID")}</span>}
+              {layers.ma20 && activeBar.ma20 != null && <span className="text-amber-400">MA20:{activeBar.ma20.toLocaleString("id-ID")}</span>}
+              {layers.ma200 && activeBar.ma200 != null && <span className="text-purple-400">MA200:{activeBar.ma200.toLocaleString("id-ID")}</span>}
+              {layers.vwap && activeBar.vwap != null && <span className="text-pink-400">VWAP:{activeBar.vwap.toLocaleString("id-ID")}</span>}
+              {layers.bb && activeBar.bb_upper != null && <span className="text-teal-300">BB:{activeBar.bb_lower.toLocaleString("id-ID")}-{activeBar.bb_upper.toLocaleString("id-ID")}</span>}
+            </div>
+          )}
+
+          {loading && candles.length === 0 && (
+            <div className="h-[360px] flex items-center justify-center text-xs font-mono text-cyan-300 animate-pulse">
+              Memuat Candlestick IDX:{ticker} + Indikator...
+            </div>
+          )}
+          {err && (
+            <div className="p-4 text-xs text-rose-300 bg-rose-500/10">{err}</div>
+          )}
+
+          {/* Panel Utama: Candlestick + MA5/20/200 + BB + VWAP + Volume */}
+          <div ref={mainRef} className="w-full" />
+
+          {/* Panel MACD */}
+          {layers.macd && candles.length > 0 && (
+            <div className="border-t border-slate-800/90">
+              <div className="px-3 py-0.5 bg-slate-950/80 flex items-center gap-3 text-[10px] font-mono">
+                <span className="font-bold text-slate-400">MACD (12,26,9)</span>
+                {activeBar && activeBar.macd != null && (
+                  <>
+                    <span className="text-sky-400">MACD: {activeBar.macd}</span>
+                    <span className="text-amber-400">Sig: {activeBar.macd_signal}</span>
+                    <span className={activeBar.macd_hist >= 0 ? "text-emerald-400" : "text-rose-400"}>Hist: {activeBar.macd_hist}</span>
+                  </>
+                )}
+              </div>
+              <div ref={macdRef} className="w-full" />
+            </div>
+          )}
+
+          {/* Panel RSI */}
+          {layers.rsi && candles.length > 0 && (
+            <div className="border-t border-slate-800/90">
+              <div className="px-3 py-0.5 bg-slate-950/80 flex items-center gap-3 text-[10px] font-mono">
+                <span className="font-bold text-slate-400">RSI (14)</span>
+                {activeBar && activeBar.rsi != null && (
+                  <span className={activeBar.rsi >= 70 ? "text-rose-400 font-bold" : activeBar.rsi <= 30 ? "text-emerald-400 font-bold" : "text-purple-300 font-bold"}>
+                    {activeBar.rsi}
+                  </span>
+                )}
+              </div>
+              <div ref={rsiRef} className="w-full" />
+            </div>
+          )}
+        </div>
+      );
     }
 
-    function TradingViewGauge({ ticker }) {
-      const ref = useRef(null);
-      useEffect(() => {
-        if (!ticker || !ref.current) return;
-        ref.current.innerHTML = "";
-        const wrap = document.createElement("div");
-        wrap.className = "tradingview-widget-container";
-        wrap.style.height = "100%"; wrap.style.width = "100%";
-        const w = document.createElement("div");
-        w.className = "tradingview-widget-container__widget";
-        wrap.appendChild(w);
-        const s = document.createElement("script");
-        s.type = "text/javascript";
-        s.src = "https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js";
-        s.async = true;
-        s.text = JSON.stringify({ interval: "1D", width: "100%", isTransparent: true, height: "100%", symbol: "IDX:" + ticker, showIntervalTabs: true, displayMode: "multiple", locale: "id", colorTheme: "dark" });
-        wrap.appendChild(s);
-        ref.current.appendChild(wrap);
-      }, [ticker]);
-      return <div ref={ref} className="w-full h-[380px] bg-slate-950" />;
-    }
+    function IdxTechnicalSpeedometer({ stock }) {
+      if (!stock) return null;
+      const score = stock.tv_rec != null ? stock.tv_rec : ((stock.alpha_score - 50) / 50);
+      const clamped = Math.max(-1, Math.min(1, Number(score)));
+      const deg = clamped * 90; // -90 (Strong Sell) to +90 (Strong Buy)
 
-    function TradingViewFinancialsWidget({ ticker }) {
-      const ref = useRef(null);
-      useEffect(() => {
-        if (!ticker || !ref.current) return;
-        ref.current.innerHTML = "";
-        const wrap = document.createElement("div");
-        wrap.className = "tradingview-widget-container";
-        wrap.style.width = "100%"; wrap.style.height = "640px";
-        const w = document.createElement("div");
-        w.className = "tradingview-widget-container__widget";
-        w.style.width = "100%"; w.style.height = "100%";
-        wrap.appendChild(w);
-        const s = document.createElement("script");
-        s.type = "text/javascript";
-        s.src = "https://s3.tradingview.com/external-embedding/embed-widget-financials.js";
-        s.async = true;
-        s.text = JSON.stringify({ isTransparent: true, largeChartUrl: "", displayMode: "regular", width: "100%", height: "100%", colorTheme: "dark", symbol: "IDX:" + ticker, locale: "id" });
-        wrap.appendChild(s);
-        ref.current.appendChild(wrap);
-      }, [ticker]);
-      return <div ref={ref} style={{ width: "100%", height: "640px" }} className="bg-slate-950" />;
+      let label = "NETRAL", badgeCls = "text-slate-300 bg-slate-800 border-slate-700";
+      if (clamped >= 0.5) { label = "STRONG BUY"; badgeCls = "text-emerald-300 bg-emerald-500/20 border-emerald-500/40"; }
+      else if (clamped >= 0.1) { label = "BUY"; badgeCls = "text-cyan-300 bg-cyan-500/20 border-cyan-500/40"; }
+      else if (clamped <= -0.5) { label = "STRONG SELL"; badgeCls = "text-rose-300 bg-rose-500/20 border-rose-500/40"; }
+      else if (clamped <= -0.1) { label = "SELL"; badgeCls = "text-amber-300 bg-amber-500/20 border-amber-500/40"; }
+
+      return (
+        <div className="p-4 bg-slate-950 space-y-4">
+          <div className="flex flex-col items-center">
+            <svg viewBox="0 0 240 135" className="w-60 h-32">
+              <path d="M 20 120 A 100 100 0 0 1 65 36" fill="none" stroke="#f43f5e" strokeWidth="14" strokeLinecap="round" />
+              <path d="M 70 33 A 100 100 0 0 1 115 20" fill="none" stroke="#fb923c" strokeWidth="14" />
+              <path d="M 125 20 A 100 100 0 0 1 170 33" fill="none" stroke="#38bdf8" strokeWidth="14" />
+              <path d="M 175 36 A 100 100 0 0 1 220 120" fill="none" stroke="#10b981" strokeWidth="14" strokeLinecap="round" />
+              <g transform={`translate(120, 120) rotate(${deg})`}>
+                <polygon points="-4,0 4,0 0,-84" fill="#f8fafc" />
+                <circle cx="0" cy="0" r="8" fill="#10b981" stroke="#0f172a" strokeWidth="2" />
+              </g>
+            </svg>
+            <span className={`px-3 py-1 rounded-full text-xs font-extrabold border font-mono ${badgeCls}`}>{label} ({clamped >= 0 ? "+" : ""}{clamped.toFixed(2)})</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center text-[11px] font-mono">
+            <div className="bg-slate-900 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400 font-sans">Trend EMA20/200</div>
+              <div className={stock.close > stock.ema20 ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>{stock.close > stock.ema20 ? "BULLISH" : "BEARISH"}</div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400 font-sans">MACD Signal</div>
+              <div className={stock.macd_bull ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>{stock.macd_bull ? "GOLDEN" : "DEATH"}</div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400 font-sans">Posisi VWAP</div>
+              <div className={stock.close >= stock.vwap ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>{stock.close >= stock.vwap ? "DI ATAS" : "DI BAWAH"}</div>
+            </div>
+          </div>
+        </div>
+      );
     }
 
     function RrgSectorChart({ sectors }) {
@@ -464,7 +832,7 @@ n<!DOCTYPE html>
                 )}
               </div>
               <div className="glass rounded-2xl p-4 space-y-3">
-                <div className="text-xs font-bold uppercase text-emerald-300">📌 Ringkasan Statistik Live TradingView</div>
+                <div className="text-xs font-bold uppercase text-emerald-300">📌 Ringkasan Statistik Live IDX</div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                   <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2.5"><div className="text-[10px] text-slate-400">Sektor / Industri</div><div className="font-semibold text-white mt-0.5">{stock.sector}</div><div className="text-[10px] text-slate-400 truncate">{stock.industry}</div></div>
                   <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2.5"><div className="text-[10px] text-slate-400">Market Cap</div><div className="font-mono font-bold text-white mt-0.5">Rp {stock.mcap_t} T</div><div className="text-[10px] text-cyan-300">Val: Rp {stock.value_traded_b} M</div></div>
@@ -516,7 +884,6 @@ n<!DOCTYPE html>
               </div>
             </div>
           </div>
-          <div className="glass rounded-2xl overflow-hidden"><div className="px-4 py-2.5 border-b border-slate-800 text-xs font-bold text-slate-300">📑 Laporan Keuangan Resmi TradingView (Laba Rugi, Neraca, Arus Kas • IDX:{stock.ticker})</div><TradingViewFinancialsWidget ticker={stock.ticker} /></div>
         </div>
       );
     }
@@ -706,7 +1073,7 @@ n<!DOCTYPE html>
 
       return (
         <div className="space-y-5">
-          <div className="glass rounded-2xl p-4"><h2 className="text-lg font-extrabold text-white">📓 Portofolio Live, Jurnal Trading & Kalkulator Zakat Saham</h2><p className="text-xs text-slate-400">Otomatis menghitung P&L dengan harga live TradingView</p></div>
+          <div className="glass rounded-2xl p-4"><h2 className="text-lg font-extrabold text-white">📓 Portofolio Live, Jurnal Trading & Kalkulator Zakat Saham</h2><p className="text-xs text-slate-400">Otomatis menghitung P&L dengan harga live IDX</p></div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="glass rounded-xl p-3.5"><div className="text-xs text-slate-400">Nilai Portofolio Live</div><div className="text-xl font-extrabold font-mono text-white mt-1">{fmtRp(totalAssetOpen)}</div></div>
             <div className="glass rounded-xl p-3.5"><div className="text-xs text-slate-400">Unrealized P&L</div><div className={`text-xl font-extrabold font-mono mt-1 ${unrealPnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>{unrealPnl >= 0 ? "+" : ""}{fmtRp(unrealPnl)}</div></div>
@@ -833,7 +1200,7 @@ n<!DOCTYPE html>
           setStocks(data.stocks || []);
         } catch (e) { setError(e.message); } finally { setLoading(false); }
       };
-      useEffect(() => { fetchScan(false); const id = setInterval(() => fetchScan(false), 60000); return () => clearInterval(id); }, []);
+      useEffect(() => { fetchScan(false); const id = setInterval(() => fetchScan(false), 30000); return () => clearInterval(id); }, []);
 
       const openIssiModal = async () => { setShowIssiModal(true); try { const r = await fetch("/api/issi"); const d = await r.json(); setIssiText((d.tickers || []).join("\n")); } catch {} };
       const saveIssiList = async () => {
@@ -894,14 +1261,14 @@ n<!DOCTYPE html>
 
       return (
         <div className="min-h-screen flex flex-col">
-          <TickerTape />
+          <IdxTickerTape stocks={stocks} onSelectTicker={jumpToTicker} />
           <header className="border-b border-slate-800/80 bg-slate-950/85 sticky top-0 z-30 backdrop-blur-xl">
             <div className="max-w-[1800px] mx-auto px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-400 to-cyan-500 flex items-center justify-center text-slate-950 font-extrabold text-lg">α</div>
                 <div>
                   <div className="flex items-center gap-2"><h1 className="text-lg font-extrabold text-white">ALPHA <span className="text-emerald-400">IDX</span> PRO</h1><span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">IHSG & ISSI TERMINAL</span></div>
-                  <p className="text-[11px] text-slate-400">Quant Screener • Multi-Source AI • Rotasi Sektor • Backtest • Jurnal Syariah</p>
+                  <p className="text-[11px] text-slate-400">Quant Screener • IDX Real-Time Chart • Multi-Source AI • Rotasi Sektor • Backtest</p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -958,7 +1325,7 @@ n<!DOCTYPE html>
                 </section>
                 <section className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                   <div className={`${expanded ? "xl:col-span-12 order-2" : "xl:col-span-7"} glass rounded-2xl overflow-hidden`}>
-                    <div className="px-4 py-3 border-b border-slate-800 flex justify-between text-xs"><span className="font-bold uppercase text-slate-300">Hasil Screening (<span className="text-emerald-400 font-mono">{filtered.length}</span> Saham)</span><span className="text-slate-400">Klik ★ Watchlist • Klik baris untuk Chart</span></div>
+                    <div className="px-4 py-3 border-b border-slate-800 flex justify-between text-xs"><span className="font-bold uppercase text-slate-300">Hasil Screening (<span className="text-emerald-400 font-mono">{filtered.length}</span> Saham)</span><span className="text-slate-400">Klik ★ Watchlist • Klik baris untuk Chart IDX</span></div>
                     <div className="overflow-x-auto max-h-[760px] overflow-y-auto">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-slate-900/95 sticky top-0 z-10 text-[11px] uppercase text-slate-400 border-b border-slate-800">
@@ -1032,16 +1399,21 @@ n<!DOCTYPE html>
 
                       <div className="glass rounded-2xl overflow-hidden">
                         <div className="px-4 py-2.5 border-b border-slate-800 flex justify-between items-center">
-                          <span className="text-xs font-bold text-white">Chart Live TradingView: <span className="text-emerald-400 font-mono">IDX:{selected.ticker}</span></span>
+                          <span className="text-xs font-bold text-white">Chart IDX Real-Time: <span className="text-emerald-400 font-mono">IDX:{selected.ticker}</span></span>
                           <div className="flex items-center gap-2">
-                            <select value={interval} onChange={(e) => setIntervalTv(e.target.value)} className="h-7 bg-slate-900 border border-slate-700 rounded-md px-2 text-[11px] text-slate-200"><option value="15">15m</option><option value="60">1 Jam</option><option value="D">Daily</option><option value="W">Weekly</option></select>
+                            <select value={interval} onChange={(e) => setIntervalTv(e.target.value)} className="h-7 bg-slate-900 border border-slate-700 rounded-md px-2 text-[11px] text-slate-200">
+                              <option value="15">15m</option>
+                              <option value="60">1 Jam</option>
+                              <option value="D">Daily</option>
+                              <option value="W">Weekly</option>
+                            </select>
                             <button onClick={() => setExpanded(!expanded)} className="h-7 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200">{expanded ? "⤡ Perkecil" : "⤢ Perbesar"}</button>
                           </div>
                         </div>
-                        <TradingViewChart ticker={selected.ticker} interval={interval} expanded={expanded} />
+                        <IdxCandlestickChart ticker={selected.ticker} interval={interval} expanded={expanded} stockPlan={selected.plan} />
                       </div>
 
-                      <div className="glass rounded-2xl overflow-hidden"><div className="px-4 py-2.5 border-b border-slate-800 text-xs font-bold text-slate-300">Speedometer Teknikal TradingView</div><TradingViewGauge ticker={selected.ticker} /></div>
+                      <div className="glass rounded-2xl overflow-hidden"><div className="px-4 py-2.5 border-b border-slate-800 text-xs font-bold text-slate-300">Speedometer Teknikal IDX</div><IdxTechnicalSpeedometer stock={selected} /></div>
                     </div>
                   )}
                 </section>

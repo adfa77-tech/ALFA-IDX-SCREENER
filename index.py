@@ -19,7 +19,7 @@ ISSI_TMP_FILE = "/tmp/issi_list.txt"
 
 CACHE_TTL = 25
 PROFILE_TTL = 300
-OHLCV_TTL = 300
+OHLCV_TTL = 45
 NEWS_TTL = 300
 
 _cache = {"timestamp": 0, "data": None}
@@ -593,7 +593,7 @@ def get_market_data(force=False):
         "total_scanned": len(results),
         "total_issi": sum(1 for r in results if r["is_issi"]),
         "strong_buy_count": sum(1 for r in results if r["signal_code"] in ("STRONG_BUY", "BUY_BREAKOUT")),
-        "source": "TradingView Live Scanner (IDX)",
+        "source": "IDX Live Scanner",
         "stocks": results,
     }
     _cache["timestamp"] = now
@@ -601,14 +601,16 @@ def get_market_data(force=False):
     return payload
 
 
-def fetch_yf_ohlcv(ticker, range_str="1y"):
-    key = f"{ticker}:{range_str}"
+def fetch_yf_ohlcv(ticker, range_str="1y", interval_str="1d"):
+    key = f"{ticker}:{range_str}:{interval_str}"
     now = time.time()
+    ttl = 15 if interval_str in ("5m", "15m", "60m") else OHLCV_TTL
     cached = _ohlcv_cache.get(key)
-    if cached and (now - cached["ts"] < OHLCV_TTL):
+    if cached and (now - cached["ts"] < ttl):
         return cached["bars"]
 
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}.JK?range={range_str}&interval=1d"
+    sym = "^JKSE" if ticker.upper() in ("IHSG", "COMPOSITE", "^JKSE") else f"{urllib.parse.quote(ticker.upper())}.JK"
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={range_str}&interval={interval_str}"
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
@@ -628,6 +630,7 @@ def fetch_yf_ohlcv(ticker, range_str="1y"):
     closes = quote.get("close") or []
     vols = quote.get("volume") or []
 
+    is_intraday = interval_str in ("5m", "15m", "60m")
     bars = []
     for i, ts in enumerate(ts_list):
         c = closes[i] if i < len(closes) else None
@@ -637,8 +640,10 @@ def fetch_yf_ohlcv(ticker, range_str="1y"):
         v = vols[i] if i < len(vols) else 0
         if c is None or o is None or h is None or l is None or c <= 0:
             continue
+        wib_tm = time.gmtime(ts + 7 * 3600)
         bars.append({
-            "date": time.strftime("%Y-%m-%d", time.gmtime(ts + 7 * 3600)),
+            "time": int(ts + 7 * 3600) if is_intraday else time.strftime("%Y-%m-%d", wib_tm),
+            "date": time.strftime("%Y-%m-%d %H:%M", wib_tm) if is_intraday else time.strftime("%Y-%m-%d", wib_tm),
             "open": float(o),
             "high": float(h),
             "low": float(l),
@@ -647,6 +652,122 @@ def fetch_yf_ohlcv(ticker, range_str="1y"):
         })
     _ohlcv_cache[key] = {"ts": now, "bars": bars}
     return bars
+
+
+def compute_chart_indicators(bars):
+    if not bars:
+        return []
+    n = len(bars)
+    closes = [b["close"] for b in bars]
+    highs = [b["high"] for b in bars]
+    lows = [b["low"] for b in bars]
+    vols = [b["volume"] for b in bars]
+
+    def calc_sma(arr, period):
+        out = [None] * n
+        for i in range(period - 1, n):
+            out[i] = round(sum(arr[i - period + 1 : i + 1]) / period, 2)
+        return out
+
+    def calc_ema(arr, period):
+        out = [None] * n
+        if n < period:
+            return out
+        k = 2.0 / (period + 1)
+        out[period - 1] = sum(arr[:period]) / period
+        for i in range(period, n):
+            out[i] = arr[i] * k + out[i - 1] * (1 - k)
+        return [round(v, 2) if v is not None else None for v in out]
+
+    ma5 = calc_sma(closes, 5)
+    ma20 = calc_sma(closes, 20)
+    ma200 = calc_sma(closes, 200)
+
+    # Bollinger Bands (20, 2)
+    bb_upper = [None] * n
+    bb_lower = [None] * n
+    for i in range(19, n):
+        mean = ma20[i]
+        std = math.sqrt(sum((x - mean) ** 2 for x in closes[i - 19 : i + 1]) / 20.0)
+        bb_upper[i] = round(mean + 2.0 * std, 2)
+        bb_lower[i] = round(mean - 2.0 * std, 2)
+
+    # MACD (12, 26, 9)
+    ema12 = calc_ema(closes, 12)
+    ema26 = calc_ema(closes, 26)
+    macd_line = [
+        round(ema12[i] - ema26[i], 2) if (ema12[i] is not None and ema26[i] is not None) else None
+        for i in range(n)
+    ]
+
+    macd_sig = [None] * n
+    valid_macd = [(i, v) for i, v in enumerate(macd_line) if v is not None]
+    if len(valid_macd) >= 9:
+        k9 = 2.0 / 10.0
+        first_idx = valid_macd[8][0]
+        macd_sig[first_idx] = sum(x[1] for x in valid_macd[:9]) / 9.0
+        for idx, val in valid_macd[9:]:
+            macd_sig[idx] = val * k9 + macd_sig[idx - 1] * (1 - k9)
+        macd_sig = [round(v, 2) if v is not None else None for v in macd_sig]
+
+    macd_hist = [
+        round(macd_line[i] - macd_sig[i], 2) if (macd_line[i] is not None and macd_sig[i] is not None) else None
+        for i in range(n)
+    ]
+
+    # RSI (14) - Wilder's Smoothing
+    rsi14 = [None] * n
+    if n > 14:
+        gains = [max(0.0, closes[i] - closes[i - 1]) for i in range(1, n)]
+        losses = [max(0.0, closes[i - 1] - closes[i]) for i in range(1, n)]
+        avg_gain = sum(gains[:14]) / 14.0
+        avg_loss = sum(losses[:14]) / 14.0
+        rsi14[14] = 100.0 if avg_loss == 0 else round(100.0 - (100.0 / (1.0 + avg_gain / avg_loss)), 2)
+        for i in range(15, n):
+            avg_gain = (avg_gain * 13.0 + gains[i - 1]) / 14.0
+            avg_loss = (avg_loss * 13.0 + losses[i - 1]) / 14.0
+            rsi14[i] = 100.0 if avg_loss == 0 else round(100.0 - (100.0 / (1.0 + avg_gain / avg_loss)), 2)
+
+    # VWAP (Anchored per session for intraday, 20-bar rolling VWAP for daily/weekly)
+    vwap = [None] * n
+    is_intraday = ":" in str(bars[0]["date"])
+    if is_intraday:
+        cur_day = ""
+        cum_pv = 0.0
+        cum_v = 0.0
+        for i in range(n):
+            day_str = str(bars[i]["date"])[:10]
+            if day_str != cur_day:
+                cur_day = day_str
+                cum_pv = 0.0
+                cum_v = 0.0
+            tp = (highs[i] + lows[i] + closes[i]) / 3.0
+            cum_pv += tp * vols[i]
+            cum_v += vols[i]
+            vwap[i] = round(cum_pv / cum_v, 2) if cum_v > 0 else round(tp, 2)
+    else:
+        for i in range(n):
+            start = max(0, i - 19)
+            cum_pv = sum(((highs[j] + lows[j] + closes[j]) / 3.0) * vols[j] for j in range(start, i + 1))
+            cum_v = sum(vols[j] for j in range(start, i + 1))
+            vwap[i] = round(cum_pv / cum_v, 2) if cum_v > 0 else round((highs[i] + lows[i] + closes[i]) / 3.0, 2)
+
+    enriched = []
+    for i, b in enumerate(bars):
+        enriched.append({
+            **b,
+            "ma5": ma5[i],
+            "ma20": ma20[i],
+            "ma200": ma200[i],
+            "bb_upper": bb_upper[i],
+            "bb_lower": bb_lower[i],
+            "vwap": vwap[i],
+            "macd": macd_line[i],
+            "macd_signal": macd_sig[i],
+            "macd_hist": macd_hist[i],
+            "rsi": rsi14[i],
+        })
+    return enriched
 
 
 def fetch_google_news_id(query_str, limit=8):
@@ -1158,8 +1279,8 @@ def build_quant_ai_report(s, all_stocks, hist_ctx, profile_ctx, news_items, ques
         },
         "qa_answer": qa_answer,
         "sources_used": [
-            "TradingView Live Scanner",
-            "Yahoo Finance 6M OHLCV" if hist_ctx.get("available") else "TradingView Historical",
+            "IDX Live Market Scanner",
+            "Yahoo Finance 6M OHLCV" if hist_ctx.get("available") else "IDX Historical",
             "Yahoo Finance Ownership & Calendar" if (profile_ctx or {}).get("yahoo_ok") else "IDX Syariah Audit",
             f"Berita Ekonomi ID ({len(news_items)} artikel)",
         ],
@@ -1175,7 +1296,7 @@ def call_gemini_ai(s, quant_report, question, api_key):
     news_block = "\n".join(headlines) if headlines else "- Tidak ada berita terkini yang signifikan."
     prompt = (
         f"Kamu adalah Kepala Riset Ekuitas Pasar Modal Indonesia (BEI/IDX). Lakukan analisa mendalam berbasis 4 sumber data berikut untuk IDX:{s['ticker']} ({s['name']}):\n"
-        f"1) TRADINGVIEW LIVE: Harga Rp {s['close']:,} ({s['change']:+.2f}%), Val Rp {s['value_traded_b']}M, RVOL {s['rvol']}x, Alpha {s['alpha_score']}/100 ({s['signal']}), RSI {s['rsi']}, ADX {s['adx']}, VWAP Rp {s['vwap']:,}, EMA20/50/200={s['ema20']:,}/{s['ema50']:,}/{s['ema200']:,}.\n"
+        f"1) IDX LIVE SCANNER: Harga Rp {s['close']:,} ({s['change']:+.2f}%), Val Rp {s['value_traded_b']}M, RVOL {s['rvol']}x, Alpha {s['alpha_score']}/100 ({s['signal']}), RSI {s['rsi']}, ADX {s['adx']}, VWAP Rp {s['vwap']:,}, EMA20/50/200={s['ema20']:,}/{s['ema50']:,}/{s['ema200']:,}.\n"
         f"   Sektor {s['sector']} (Peringkat #{ctx['rank']}/{ctx['total_peers']}, rata-rata skor {ctx['avg_score']}). Top Peers: {json.dumps(ctx['top_peers'])}\n"
         f"2) HISTORIS 6 BULAN: Return 1M={hc.get('ret_1m')}%, 3M={hc.get('ret_3m')}%, 6M={hc.get('ret_6m')}%, Hari Akumulasi vs Distribusi (20D)={hc.get('acc_days_20')} vs {hc.get('dist_days_20')}, Support 20D Rp {hc.get('support_20d')}, Resistance 20D Rp {hc.get('resistance_20d')}, Volatilitas={hc.get('volatility_ann')}%.\n"
         f"3) FUNDAMENTAL, SYARIAH & KEPEMILIKAN: ISSI={s['is_issi']}, Utang/Aset={s['debt_asset_ratio']}%, PER={s['pe']}x, PBV={s['pbv']}x, ROE={s['roe']}%, DivYield={s['div_yield']}%, Kepemilikan={json.dumps(quant_report['ownership'])}, Kalender={json.dumps(quant_report['calendar'])}.\n"
@@ -1365,6 +1486,49 @@ def scan(force: int = 0):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+@app.get("/api/chart")
+def stock_chart(ticker: str = "BRIS", interval: str = "1d"):
+    t = (ticker or "BRIS").upper().strip()
+    tf_map = {
+        "15": ("5d", "15m", 220),
+        "15m": ("5d", "15m", 220),
+        "60": ("1mo", "60m", 220),
+        "60m": ("1mo", "60m", 220),
+        "D": ("2y", "1d", 250),
+        "1d": ("2y", "1d", 250),
+        "W": ("5y", "1wk", 260),
+        "1wk": ("5y", "1wk", 260),
+    }
+    rng, yf_int, limit = tf_map.get(interval, ("2y", "1d", 250))
+    try:
+        bars = fetch_yf_ohlcv(t, rng, yf_int)
+        # Sinkronkan bar terakhir dengan harga live scanner jika timeframe harian
+        if yf_int == "1d" and bars:
+            try:
+                mkt = get_market_data(force=False)
+                st = next((x for x in mkt.get("stocks", []) if x["ticker"] == t), None)
+                if st and st.get("close", 0) > 0:
+                    today_wib = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7 * 3600))
+                    last_bar = bars[-1]
+                    if last_bar["date"] == today_wib:
+                        last_bar["close"] = float(st["close"])
+                        last_bar["high"] = max(last_bar["high"], float(st["close"]))
+                        last_bar["low"] = min(last_bar["low"], float(st["close"]))
+                        if st.get("volume", 0) > last_bar["volume"]:
+                            last_bar["volume"] = float(st["volume"])
+            except Exception:
+                pass
+        enriched = compute_chart_indicators(bars)
+        return {
+            "ticker": t,
+            "interval": yf_int,
+            "updated_at": time.strftime("%H:%M:%S WIB", time.gmtime(time.time() + 7 * 3600)),
+            "candles": enriched[-limit:],
+        }
+    except Exception as e:
+        return JSONResponse({"error": f"Gagal memuat chart IDX {t}: {e}"}, status_code=500)
+
+
 @app.get("/api/sectors")
 def sectors():
     try:
@@ -1483,7 +1647,7 @@ def compare_stocks(tickers: str = "BRIS,TLKM,ADRO"):
 
         series = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            futs = {t: ex.submit(fetch_yf_ohlcv, t, "6mo") for t in t_list}
+            futs = {t: ex.submit(fetch_yf_ohlcv, t, "6mo", "1d") for t in t_list}
             for t, fut in futs.items():
                 try:
                     bars = fut.result()
@@ -1506,7 +1670,7 @@ def backtest(ticker: str = "BRIS", strategy: str = "BREAKOUT", range_str: str = 
     strat = (strategy or "BREAKOUT").upper().strip()
     rng = range_str if range_str in ("6mo", "1y", "2y") else "1y"
     try:
-        bars = fetch_yf_ohlcv(t, rng)
+        bars = fetch_yf_ohlcv(t, rng, "1d")
         sim = run_backtest_sim(bars, strat)
         if "error" in sim:
             return JSONResponse(sim, status_code=400)
@@ -1531,7 +1695,7 @@ async def ai_analyze(request: Request):
             return JSONResponse({"error": f"Saham {ticker} tidak ditemukan."}, status_code=404)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            f_ohlcv = ex.submit(fetch_yf_ohlcv, ticker, "6mo")
+            f_ohlcv = ex.submit(fetch_yf_ohlcv, ticker, "6mo", "1d")
             f_prof = ex.submit(fetch_yahoo_profile, ticker, s)
             f_news = ex.submit(fetch_google_news_id, f"saham {ticker} BEI", 6)
 
